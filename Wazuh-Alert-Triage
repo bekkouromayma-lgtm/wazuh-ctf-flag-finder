@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Triage des alertes Wazuh extraites d'un PDF.
+Usage: python3 triage.py DEVOIR__wazuh_alerts_1000.pdf
+"""
+import csv, ipaddress, json, re, subprocess, sys
+from collections import Counter
+
+# ---------- 1. Extraction et parsing ----------
+pdf = sys.argv[1]
+text = subprocess.run(["pdftotext", pdf, "-"], capture_output=True, text=True).stdout
+text = text.replace("\f", "")
+text = re.sub(r'(?<=[-\w/.:\\])\n(?=[-\w/.\\])', '', text).replace("\n", " ")
+
+alerts, bad = [], 0
+for p in re.split(r'(?<=\})\s+(?=\{"timestamp")', text):
+    try:
+        alerts.append(json.loads(p))
+    except json.JSONDecodeError:
+        bad += 1
+print(f"[+] {len(alerts)} alertes chargees ({bad} illisibles)")
+
+# ---------- 2. Normalisation ----------
+# Le PDF coupe parfois les noms de machines ("web- server-01"): on les recolle.
+HOSTS = ["fw-gateway", "web-server-01", "app-server-03", "db-server-02",
+         "mail-server-06", "dev-laptop-08", "win-server-07",
+         "win-workstation-04", "proxy-10", "backup-09"]
+def host(a):
+    n = re.sub(r"[\s-]", "", a["agent"]["name"])
+    for h in HOSTS:
+        if re.sub(r"-", "", h) == n:
+            return h
+    return a["agent"]["name"]
+
+def comment(a):
+    return a.get("comment", "").replace(" ", "").upper()
+
+INTERNES = [ipaddress.ip_network(n) for n in
+            ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")]
+def is_public(ip):
+    # "public" = pas une IP interne RFC1918 (les plages 198.51.100.x / 203.0.113.x
+    # du TP sont des plages de documentation: on les traite comme externes)
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return not any(a in n for n in INTERNES)
+
+IP_RE = re.compile(r'\b\d{1,3}(?:\.\d{1,3}){3}\b')
+
+# ---------- 3. IOC: IPs/domaines trouves dans les alertes critiques ----------
+# 100200 = processus Windows suspect, 100210 = reverse shell / telechargement
+ioc_ips = set()
+for a in alerts:
+    if str(a["rule"]["id"]) in ("100200", "100210"):
+        ioc_ips |= {i for i in IP_RE.findall(a["full_log"]) if is_public(i)}
+# IPs publiques deja declarees en brute force (regle 5712)
+bf_ips = {i for a in alerts if str(a["rule"]["id"]) == "5712"
+          for i in IP_RE.findall(a["full_log"]) if is_public(i)}
+attackers = ioc_ips | bf_ips
+print("[+] IOC (C2 / payload):", sorted(ioc_ips))
+print("[+] IPs brute force (5712):", sorted(bf_ips))
+
+CRITICAL = ("/etc/shadow", "/etc/passwd", "/etc/sudoers", "authorized_keys",
+            "/usr/bin/sudo", "/bin/ls", "/var/log/secure", "index.php")
+
+def classify(a):
+    r = a["rule"]
+    rid, groups = str(r["id"]), r.get("groups", [])
+    c = comment(a)
+    raw = json.dumps(a)
+    if c.startswith("FAUX") or "false_positive" in groups:
+        return "FP"
+    if c.startswith("BRUIT"):
+        return "Benin (bruit)"
+    if c.startswith("ÀENRICHIR") or c.startswith("AENRICHIR"):
+        return "A enrichir (a verifier)"
+    if rid in ("100200", "100210"):
+        return "TP CRITIQUE (execution malveillante)"
+    if any(ip in raw for ip in ioc_ips):
+        return "TP (infra attaquant: C2/payload)"
+    if rid == "5712" or any(ip in raw for ip in attackers):
+        return "TP (brute force / recon externe)"
+    if rid == "5402":
+        return "Suspect (sudo/privesc)"
+    if "syscheck" in groups and any(x in a.get("syscheck", {}).get("path", "") for x in CRITICAL):
+        return "Suspect (fichier critique)"
+    if rid == "510":
+        return "A verifier (rootkit)"
+    if "attack" in groups or rid in ("5710", "60104") or rid.startswith("311"):
+        return "TP faible (bruit internet)"
+    return "Benin"
+
+# ---------- 4. Resultats ----------
+rows = [(a["timestamp"], host(a), a["rule"]["id"], a["rule"]["level"],
+         classify(a), a["full_log"][:90]) for a in alerts]
+
+print("\n--- Classification ---")
+for label, n in Counter(r[4] for r in rows).most_common():
+    print(f"{n:5}  {label}")
+
+print("\n--- Alertes critiques par machine ---")
+crit = Counter(r[1] for r in rows if r[4].startswith("TP CRITIQUE"))
+for h, n in crit.most_common():
+    print(f"{n:3}  {h}")
+
+print("\n--- Detail des executions malveillantes ---")
+for r in sorted(rows, key=lambda r: r[0].replace("-", "").replace(" ", "")):
+    if r[4].startswith("TP CRITIQUE"):
+        print(r[0][:19], r[1], "|", r[5])
+
+with open("triage_result.csv", "w", newline="", encoding="utf-8") as f:
+    w = csv.writer(f)
+    w.writerow(["timestamp", "agent", "rule_id", "level", "classe", "log"])
+    w.writerows(rows)
+print("\n[+] Resultat complet: triage_result.csv")
